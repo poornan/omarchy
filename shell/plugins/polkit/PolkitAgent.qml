@@ -40,6 +40,9 @@ Item {
   // in the agents plugin takes the padlock's place. Looked up per prompt, and
   // the padlock waits for the answer so it doesn't flash before the mark.
   property var currentAgent: null
+  // The whole command line of a pkexec prompt, when pkexec cut the one in its
+  // message and the lookup found the process: shown in place of the cut one.
+  property string currentCommand: ""
   property bool requesterPending: false
   property int requestSerial: 0
   readonly property url agentMarkSource: {
@@ -99,7 +102,7 @@ Item {
   }
 
   // The command a pkexec prompt runs, shown on the second line under the heading.
-  readonly property string labelProgram: PolkitModel.singleLine(PolkitModel.promptProgram(currentMessage))
+  readonly property string labelProgram: PolkitModel.singleLine(currentCommand !== "" ? currentCommand : PolkitModel.promptProgram(currentMessage))
 
   ShellIpc {
     target: "omarchy.polkit"
@@ -123,6 +126,7 @@ Item {
 
   function clearRequester() {
     currentAgent = null
+    currentCommand = ""
     requesterPending = false
     requesterTimeout.stop()
     // A lookup still running is for a prompt that's gone, not for what comes
@@ -325,7 +329,10 @@ Item {
     onExited: {
       if (forSerial === root.requestSerial) {
         requesterTimeout.stop()
-        if (root.dialogVisible) root.currentAgent = PolkitModel.parseRequester(requesterOut.text)
+        if (root.dialogVisible) {
+          root.currentAgent = PolkitModel.parseRequester(requesterOut.text)
+          root.currentCommand = PolkitModel.requesterCommand(requesterOut.text)
+        }
         root.requesterPending = false
       } else if (root.requesterPending) {
         Qt.callLater(root.lookUpRequester)
@@ -599,6 +606,9 @@ Item {
       width: {
         var labelWidth = Math.max(labelMetrics.advanceWidth, labelMetrics.boundingRect.width)
         var programWidth = root.labelProgram !== "" ? Math.max(programMetrics.advanceWidth, programMetrics.boundingRect.width) : 0
+        // A whole command line wraps onto more lines instead of running the
+        // width of the screen.
+        if (root.currentCommand !== "") programWidth = Math.min(programWidth, Style.space(560))
         var naturalWidth = Math.ceil(Math.max(labelWidth, programWidth)) + Style.space(24)
         return panel.width > 0 ? Math.min(naturalWidth, Math.max(0, panel.width - Style.gapsOut * 2)) : naturalWidth
       }
@@ -639,7 +649,8 @@ Item {
           id: programText
           textFormat: Text.PlainText
           width: parent.width
-          maximumLineCount: 1
+          maximumLineCount: root.currentCommand !== "" ? 8 : 1
+          wrapMode: root.currentCommand !== "" ? Text.Wrap : Text.NoWrap
           visible: text !== ""
           text: root.labelProgram
           color: root.foreground
@@ -647,7 +658,7 @@ Item {
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
           horizontalAlignment: Text.AlignHCenter
-          elide: Text.ElideMiddle
+          elide: root.currentCommand !== "" ? Text.ElideRight : Text.ElideMiddle
         }
       }
     }

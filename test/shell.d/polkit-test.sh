@@ -103,6 +103,10 @@ assertEqual(JSON.stringify(polkit.parseRequester('claude\tClaude\t0\n')), JSON.s
 assertEqual(JSON.stringify(polkit.parseRequester('codex\tCodex\t1\n')), JSON.stringify({ mark: 'codex', name: 'Codex', light: true }), 'parseRequester preserves the light-variant flag')
 assertEqual(polkit.parseRequester('../../x\tBad\t0'), null, 'a mark is a file name in the agents plugin, never a path')
 assertEqual(polkit.parseRequester(''), null, 'empty requester output yields null')
+assertEqual(JSON.stringify(polkit.parseRequester('claude\tClaude\t0\n/usr/bin/sh -c a\tb\n')), JSON.stringify({ mark: 'claude', name: 'Claude', light: false }), 'parseRequester reads the agent from the first line only')
+assertEqual(polkit.parseRequester('\n/usr/bin/pacman -Syu\n'), null, 'a whole command line with no agent names none')
+assertEqual(polkit.requesterCommand('claude\tClaude\t0\n/usr/bin/sh -c one\ntwo\n'), '/usr/bin/sh -c one\ntwo', 'requesterCommand reads the whole command line after the first line, line breaks included')
+assertEqual(polkit.requesterCommand('claude\tClaude\t0\n'), '', 'requesterCommand is empty when only an agent is named')
 
 assert(
   polkit.fingerprintConfiguredFromPamConfig(`
@@ -165,6 +169,7 @@ const makeScope = () => {
     currentMessage: 'auth',
     currentLabel: 'label',
     currentAgent: { mark: 'claude', name: 'Claude', light: false },
+    currentCommand: '',
     requesterPending: false,
     requestSerial: 0,
     expected: null,
@@ -297,13 +302,18 @@ uid=$(id -u)
 proc_dir=$(mktemp -d)
 trap 'rm -rf "$proc_dir"' EXIT
 
+# A pkexec runs as root for its user, as the real one does; FAKE_EUID overrides
+# the effective uid of any process.
 fake_process() { # pid ppid comm uid [arguments...]
-  local pid=$1 ppid=$2 comm=$3 owner=$4
+  local pid=$1 ppid=$2 comm=$3 owner=$4 effective
   shift 4
+  effective=$owner
+  [[ $comm == "pkexec" ]] && effective=0
+  effective=${FAKE_EUID:-$effective}
   mkdir -p "$proc_dir/$pid"
   printf '%s\n' "$comm" >"$proc_dir/$pid/comm"
   printf '%s (%s) S %s 0 0\n' "$pid" "$comm" "$ppid" >"$proc_dir/$pid/stat"
-  printf 'Name:\t%s\nUid:\t%s\t0\t0\t0\n' "$comm" "$owner" >"$proc_dir/$pid/status"
+  printf 'Name:\t%s\nUid:\t%s\t%s\t0\t0\n' "$comm" "$owner" "$effective" >"$proc_dir/$pid/status"
   printf '%s\0' "$comm" "$@" >"$proc_dir/$pid/cmdline"
   : >"$proc_dir/$pid/environ"
 }
@@ -318,8 +328,44 @@ fake_process 101 100 bash "$uid"
 fake_process 102 101 pkexec "$uid" --disable-internal-agent "${long[@]}"
 shown="${long[*]}"
 shown="${shown:0:38} ... ${shown: -37}"
-[[ $(requester "$shown") == $'claude\tClaude\t0' ]] || fail "polkit names the agent a pkexec runs under, its command line cut as the prompt cuts it"
-pass "polkit names the agent a pkexec runs under, its command line cut as the prompt cuts it"
+[[ $(requester "$shown") == $'claude\tClaude\t0\n'"${long[*]}" ]] || fail "polkit names the agent a pkexec runs under, and the whole command line the prompt cuts"
+pass "polkit names the agent a pkexec runs under, and the whole command line the prompt cuts"
+
+rm -rf "${proc_dir:?}"/*
+fake_process 100 1 foot "$uid"
+fake_process 101 100 pkexec "$uid" "${long[@]}"
+[[ $(requester "$shown"; echo .) == $'\n'"${long[*]}"$'\n.' ]] || fail "polkit finds the whole command line of a cut prompt from a terminal, under an empty agent line"
+pass "polkit finds the whole command line of a cut prompt from a terminal, under an empty agent line"
+
+# A decoy cut to the same prompt with a different middle must never get its
+# command line shown for the real one. One that only calls itself pkexec is
+# not read at all; one that runs as root too leaves the line out.
+decoy=("${long[@]}")
+decoy[4]=other-cli
+decoy_shown="${decoy[*]}"
+[[ ${decoy_shown:0:38} == "${shown:0:38}" && ${decoy_shown: -37} == "${shown: -37}" ]] || fail "the decoy command line must be cut to the same prompt"
+FAKE_EUID=$uid fake_process 201 100 pkexec "$uid" "${decoy[@]}"
+# A root helper that is always there, such as the one holding a FUSE mount.
+FAKE_EUID=0 fake_process 300 1 fusermount3 "$uid" -o rw,nosuid,nodev -- /run/user/1000/doc
+[[ $(requester "$shown"; echo .) == $'\n'"${long[*]}"$'\n.' ]] || fail "polkit reads the whole command line from the pkexec that runs as root, not from one that only has the name"
+pass "polkit reads the whole command line from the pkexec that runs as root, not from one that only has the name"
+FAKE_EUID=0 fake_process 202 100 su "$uid" "${decoy[@]}"
+[[ -z $(requester "$shown") ]] || fail "polkit shows no whole command line when a second root process of this user could be the one asking"
+pass "polkit shows no whole command line when a second root process of this user could be the one asking"
+
+# The real pkexec started under another name is still the one read.
+rm -rf "${proc_dir:?}"/*
+fake_process 100 1 foot "$uid"
+FAKE_EUID=0 fake_process 101 100 renamed "$uid" "${long[@]}"
+FAKE_EUID=$uid fake_process 201 100 pkexec "$uid" "${decoy[@]}"
+[[ $(requester "$shown"; echo .) == $'\n'"${long[*]}"$'\n.' ]] || fail "polkit reads the whole command line from a pkexec started under another name"
+pass "polkit reads the whole command line from a pkexec started under another name"
+
+rm -rf "${proc_dir:?}"/*
+fake_process 100 1 foot "$uid"
+fake_process 101 100 pkexec "$uid" "${long[0]##*/}" "${long[@]:1}"
+[[ $(requester "$shown"; echo .) == $'\n'"${long[*]}"$'\n.' ]] || fail "polkit shows a program given by name at the path the prompt resolved it to"
+pass "polkit shows a program given by name at the path the prompt resolved it to"
 
 rm -rf "${proc_dir:?}"/*
 fake_process 100 1 foot "$uid"
@@ -381,5 +427,5 @@ fake_process 100 1 agy "$uid"
 fake_process 101 100 pkexec "$uid" /usr/bin/sh -c "$multiline_script"
 multiline_raw="/usr/bin/sh -c $multiline_script"
 multiline_shown="${multiline_raw:0:38} ... ${multiline_raw: -37}"
-[[ $(requester "$multiline_shown") == $'agy\tAntigravity\t1' ]] || fail "polkit still recognizes the agent behind a multi-line pkexec command"
-pass "polkit still recognizes the agent behind a multi-line pkexec command"
+[[ $(requester "$multiline_shown") == $'agy\tAntigravity\t1\n'"$multiline_raw" ]] || fail "polkit still recognizes the agent behind a multi-line pkexec command, and keeps its line breaks"
+pass "polkit still recognizes the agent behind a multi-line pkexec command, and keeps its line breaks"

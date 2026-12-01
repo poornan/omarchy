@@ -60,14 +60,24 @@ function expectedLabel(message, expected, nowMs) {
   return matchesProgram(promptProgram(message), String(expected.program || "")) ? String(expected.label) : ""
 }
 
-// Parse requester.py output ("<mark>\t<display name>\t<0|1>"); null otherwise.
+// Parse the first line of requester.py output ("<mark>\t<display name>\t<0|1>");
+// null otherwise.
 function parseRequester(text) {
-  var parts = String(text || "").trim().split("\t")
+  var parts = String(text || "").split("\n")[0].trim().split("\t")
   if (parts.length < 2) return null
   var mark = parts[0]
   var name = parts[1].trim()
   if (!/^[a-z0-9-]+$/.test(mark) || name === "") return null
   return { mark: mark, name: name, light: parts[2] === "1" }
+}
+
+// The whole command line requester.py found for a prompt pkexec cut: all that
+// follows its first line, which can hold line breaks of its own. Empty when
+// it sent none.
+function requesterCommand(text) {
+  var out = String(text || "")
+  var firstBreak = out.indexOf("\n")
+  return firstBreak === -1 ? "" : out.slice(firstBreak + 1).replace(/\n$/, "")
 }
 
 // Collapse line breaks and runs of whitespace so a multi-line command or
@@ -107,6 +117,7 @@ if (typeof module !== "undefined") {
     authorizationLabel: authorizationLabel,
     promptProgram: promptProgram,
     expectedLabel: expectedLabel,
-    parseRequester: parseRequester
+    parseRequester: parseRequester,
+    requesterCommand: requesterCommand
   }
 }
